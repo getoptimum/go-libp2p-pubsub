@@ -1968,6 +1968,28 @@ func (p *PubSub) PublishBatch(batch *MessageBatch, opts ...BatchPubOpt) error {
 	return nil
 }
 
+// InjectInboundRPC feeds an RPC that arrived outside the normal libp2p stream
+// path into the PubSub event loop, as if it had been received from `from` over a
+// stream. The full inbound pipeline runs unchanged: dedup and IDONTWANT
+// preprocessing, validation, and delivery. Safe to call from any goroutine.
+func (p *PubSub) InjectInboundRPC(from peer.ID, rpc *RPC) error {
+	if rpc == nil {
+		return errors.New("pubsub: InjectInboundRPC: nil rpc")
+	}
+	if from == "" {
+		return errors.New("pubsub: InjectInboundRPC: empty peer ID")
+	}
+
+	rpc.from = from
+
+	select {
+	case p.incoming <- incomingUnion{kind: incomingKindRPC, rpc: rpc}:
+		return nil
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	}
+}
+
 func (p *PubSub) nextSeqno() []byte {
 	seqno := make([]byte, 8)
 	counter := atomic.AddUint64(&p.counter, 1)

@@ -1,6 +1,7 @@
 package pubsub
 
 import (
+	"bytes"
 	"context"
 	"runtime"
 	"testing"
@@ -176,4 +177,88 @@ func TestPubSubRemovesBlacklistedPeer(t *testing.T) {
 		cancel()
 		time.Sleep(time.Millisecond * 100)
 	})
+}
+
+func TestInjectInboundRPCDeliversToSubscriber(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		hosts := getDefaultHosts(t, 2)
+		psubs := getPubsubs(ctx, hosts)
+		connect(t, hosts[0], hosts[1])
+
+		topic := "inject-topic"
+		sub, err := psubs[0].Subscribe(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		data := []byte("injected off-stream")
+		sender := psubs[1]
+		pmsg := &pb.Message{
+			Data:  data,
+			Topic: &topic,
+			From:  []byte(sender.signID),
+			Seqno: sender.nextSeqno(),
+		}
+		if err := signMessage(sender.signID, sender.signKey, pmsg); err != nil {
+			t.Fatal(err)
+		}
+
+		rpc := &RPC{RPC: pb.RPC{Publish: []*pb.Message{pmsg}}}
+		if err := psubs[0].InjectInboundRPC(hosts[1].ID(), rpc); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := sub.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, got.Data) {
+			t.Fatalf("got wrong message data: %q", got.Data)
+		}
+		if got.ReceivedFrom != hosts[1].ID() {
+			t.Fatalf("expected message received from %s, got %s", hosts[1].ID(), got.ReceivedFrom)
+		}
+	})
+}
+
+func TestInjectInboundRPCRejectsInvalidArguments(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		hosts := getDefaultHosts(t, 2)
+		psubs := getPubsubs(ctx, hosts)
+		connect(t, hosts[0], hosts[1])
+
+		if err := psubs[0].InjectInboundRPC(hosts[1].ID(), nil); err == nil {
+			t.Fatal("expected an error when injecting a nil rpc")
+		}
+
+		if err := psubs[0].InjectInboundRPC("", &RPC{}); err == nil {
+			t.Fatal("expected an error when injecting with an empty peer ID")
+		}
+	})
+}
+
+func TestInjectInboundRPCAfterContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Unbuffered and unread, so the context case is the only one that can proceed.
+	ps := &PubSub{ctx: ctx, incoming: make(chan incomingUnion)}
+
+	done := make(chan error, 1)
+	go func() { done <- ps.InjectInboundRPC(peer.ID("peer-a"), &RPC{}) }()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected an error when injecting after the context was cancelled")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("InjectInboundRPC blocked after the context was cancelled")
+	}
 }
