@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -241,6 +243,127 @@ func TestInjectInboundRPCRejectsInvalidArguments(t *testing.T) {
 			t.Fatal("expected an error when injecting with an empty peer ID")
 		}
 	})
+}
+
+// admissionBlacklist is a Blacklist whose verdict can be flipped while pubsub is
+// running, as a dynamic admission policy would.
+type admissionBlacklist struct {
+	mx      sync.Mutex
+	blocked map[peer.ID]struct{}
+}
+
+func newAdmissionBlacklist(blocked ...peer.ID) *admissionBlacklist {
+	b := &admissionBlacklist{blocked: make(map[peer.ID]struct{}, len(blocked))}
+	for _, pid := range blocked {
+		b.blocked[pid] = struct{}{}
+	}
+	return b
+}
+
+func (b *admissionBlacklist) Add(pid peer.ID) bool {
+	b.mx.Lock()
+	defer b.mx.Unlock()
+	b.blocked[pid] = struct{}{}
+	return true
+}
+
+func (b *admissionBlacklist) Contains(pid peer.ID) bool {
+	b.mx.Lock()
+	defer b.mx.Unlock()
+	_, ok := b.blocked[pid]
+	return ok
+}
+
+func (b *admissionBlacklist) admit(pid peer.ID) {
+	b.mx.Lock()
+	defer b.mx.Unlock()
+	delete(b.blocked, pid)
+}
+
+func TestRestagePeerAfterBlacklistAdmitsPeer(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		hosts := getDefaultHosts(t, 2)
+		blocked := hosts[0].ID()
+		bl := newAdmissionBlacklist(blocked)
+
+		psub0 := getPubsub(ctx, hosts[0])
+		psub1 := getPubsub(ctx, hosts[1], WithBlacklist(bl))
+
+		topic := "restage-topic"
+		if _, err := psub0.Subscribe(topic); err != nil {
+			t.Fatal(err)
+		}
+		sub1, err := psub1.Subscribe(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(500 * time.Millisecond)
+
+		if slices.Contains(psub1.ListPeers(topic), blocked) {
+			t.Fatal("expected blacklisted peer not to be staged")
+		}
+
+		// Negative control: admitting the peer on its own does not re-trigger staging.
+		bl.admit(blocked)
+		time.Sleep(500 * time.Millisecond)
+
+		if slices.Contains(psub1.ListPeers(topic), blocked) {
+			t.Fatal("expected peer to stay unstaged until RestagePeer is called")
+		}
+
+		psub1.RestagePeer(blocked)
+		time.Sleep(500 * time.Millisecond)
+
+		if !slices.Contains(psub1.ListPeers(topic), blocked) {
+			t.Fatal("expected peer to be staged after RestagePeer")
+		}
+
+		data := []byte("delivered after restage")
+		if err := psub0.Publish(topic, data); err != nil {
+			t.Fatal(err)
+		}
+
+		wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer wcancel()
+
+		got, err := sub1.Next(wctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, got.Data) {
+			t.Fatalf("got wrong message data: %q", got.Data)
+		}
+	})
+}
+
+func TestRestagePeerQueuesPeerAndSignalsLoop(t *testing.T) {
+	// No peer loop is running, so the pending set is inspectable directly.
+	ps := &PubSub{
+		newPeers:     make(chan struct{}, 1),
+		newPeersPend: make(map[peer.ID]struct{}),
+	}
+
+	ps.RestagePeer("")
+	if len(ps.newPeersPend) != 0 {
+		t.Fatal("expected an empty peer ID not to be queued for staging")
+	}
+
+	pid := peer.ID("peer-a")
+	ps.RestagePeer(pid)
+	if _, ok := ps.newPeersPend[pid]; !ok {
+		t.Fatal("expected peer to be queued for staging")
+	}
+
+	select {
+	case <-ps.newPeers:
+	default:
+		t.Fatal("expected the peer loop to be signalled")
+	}
 }
 
 func TestInjectInboundRPCAfterContextCancelled(t *testing.T) {

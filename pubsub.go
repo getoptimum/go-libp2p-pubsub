@@ -1990,6 +1990,18 @@ func (p *PubSub) InjectInboundRPC(from peer.ID, rpc *RPC) error {
 	}
 }
 
+// RestagePeer re-queues pid for consideration by the peer loop. Embedders that
+// supply a Blacklist implementing a dynamic admission policy need this: once
+// handlePendingPeers has skipped a peer, nothing else re-triggers staging for it
+// when the policy later admits it. Safe to call from any goroutine.
+func (p *PubSub) RestagePeer(pid peer.ID) {
+	if pid == "" {
+		return
+	}
+
+	p.notifyNewPeer(pid)
+}
+
 func (p *PubSub) nextSeqno() []byte {
 	seqno := make([]byte, 8)
 	counter := atomic.AddUint64(&p.counter, 1)
